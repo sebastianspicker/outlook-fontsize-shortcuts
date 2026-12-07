@@ -1,5 +1,6 @@
 # outlook-fontsize-shortcuts
 
+> **Archived proof of concept.** This repository is no longer maintained and is provided "as is", without warranty or support. It shows that a missing Outlook for Mac feature (keyboard shortcuts for text size) can be added with open-source software (Hammerspoon) instead of buying a utility. **Alternatives:** [Outlook for Mac text size](https://support.microsoft.com/en-us/outlook/change-font-sizes-in-outlook-for-mac), [macOS Zoom](https://support.apple.com/guide/mac-help/zoom-in-mh35859/mac). See [Alternatives](#alternatives).
 
 Keyboard shortcuts for changing text display size in Outlook for Mac, with support for both New and Legacy Outlook via Hammerspoon.
 
@@ -8,13 +9,14 @@ Keyboard shortcuts for changing text display size in Outlook for Mac, with suppo
 <details>
 <summary>Status and limitations</summary>
 
-**Project status: archived independent automation project.** I developed this
-Hammerspoon configuration independently alongside my main professional work. The
-repository is no longer actively maintained and remains available as a starting point
-to adapt, rather than a ready-to-use, supported Outlook product. Outlook's interface,
-localization and macOS permissions can change. Review the configuration and test
-shortcuts and settings on your own system before relying on them; responsibility for
-any adaptation and use remains with you.
+**Project status: archived proof of concept.** This repository shows that a missing
+Outlook for Mac feature (keyboard shortcuts for text size) can be added with
+open-source software (Hammerspoon) instead of buying a utility. It is no longer
+maintained and is provided "as is", without warranty or support. Microsoft ends
+support for legacy Outlook for Mac in October 2026. Outlook's interface, localization
+and macOS permissions can change. Review the configuration and test shortcuts and
+settings on your own system before reuse; responsibility for any adaptation and use
+lies with you.
 
 </details>
 
@@ -172,3 +174,12 @@ make check   # fmt-check + lint + test
 ## Security
 
 See [SECURITY.md](SECURITY.md).
+
+## Alternatives
+
+These options cover the same need without this project.
+
+| Project | What it is | Type | Link |
+|---------|------------|------|------|
+| Outlook for Mac text size | Format > Zoom while writing, Settings > Fonts, Cmd + / Cmd - in a message | built-in | [Microsoft Support](https://support.microsoft.com/en-us/outlook/change-font-sizes-in-outlook-for-mac) |
+| macOS Zoom | System-wide zoom (Option-Command-8) | built-in | [Apple Support](https://support.apple.com/guide/mac-help/zoom-in-mh35859/mac) |
