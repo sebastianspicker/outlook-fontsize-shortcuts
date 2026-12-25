@@ -1,113 +1,90 @@
 -- ~/.hammerspoon/init.lua
 --
--- outlook-fontsize-shortcuts
+-- Text Size for Outlook (outlook-fontsize-shortcuts)
 --
 -- Copy this file (along with outlook-font.lua and the outlook_font/ directory)
 -- into ~/.hammerspoon/ and reload Hammerspoon.
 --
--- If you already have an init.lua, merge the sections below into yours.
--- Each section is numbered and independent -- you can reorder or adjust them.
+-- If you already have an init.lua, add the sections below to yours and keep their
+-- order: each one uses what the sections before it define.
 
 --------------------------------------------------------------------------------
--- 1) Allow hs.application.find() to use Spotlight
---    (Needed so Hammerspoon can locate "Outlook" / "Microsoft Outlook" by name)
---------------------------------------------------------------------------------
-hs.application.enableSpotlightForNameSearches(true)
-
---------------------------------------------------------------------------------
--- 2) Import the Outlook-Font module
+-- 1) Load the module and its config (outlook-font.json next to this file)
 --------------------------------------------------------------------------------
 local of = require("outlook-font")
+of.loadConfig()
 
 --------------------------------------------------------------------------------
--- 3) Load config and bind hotkeys
---    Default shortcuts (override in outlook-font.json next to this file):
---      Ctrl+Alt+Cmd+G  ->  Increase text size
---      Ctrl+Alt+Cmd+K  ->  Decrease text size
---      Ctrl+Alt+Cmd+T  ->  Toggle (alternates increase/decrease)
---    `report` shows a notification after a successful change (hotkeys and menu).
+-- 2) Bind the shortcuts
+--    Defaults (override in outlook-font.json):
+--      Ctrl+Alt+Cmd+G  ->  Larger text
+--      Ctrl+Alt+Cmd+K  ->  Smaller text
+--      Ctrl+Alt+Cmd+T  ->  Toggle (alternates larger/smaller)
+--    The overlay confirms a change. `report` sends a notification instead if
+--    "showOverlay" is false.
 --------------------------------------------------------------------------------
-local messages = { increase = "Text size increased", decrease = "Text size decreased" }
-local function report(ok, direction)
-    if not ok then
-        return
+local function report(ok)
+    if ok and not of.cfg.showOverlay then
+        of.notify(of.name, of.toggleState and "Text is larger." or "Text is smaller.")
     end
-    if direction == "toggle" then
-        direction = of.toggleState and "increase" or "decrease"
-    end
-    of.notify("Outlook Font", messages[direction])
 end
 
-of.loadConfig()
-local hotkeyMapping = {
+local shortcuts = of.bindHotkeys({
     increase = of.cfg.hotkeys.increase,
     decrease = of.cfg.hotkeys.decrease,
     toggle = of.cfg.hotkeys.toggle,
-}
-hotkeyMapping.onComplete = report
-of.bindHotkeys(hotkeyMapping)
+    onComplete = report,
+})
 
 --------------------------------------------------------------------------------
--- 4) Build the menubar dropdown
---    Shortcut hints are shown next to each item for discoverability.
+-- 3) Build the menu. It is a function, so the Toggle item always names its next
+--    direction. Only shortcuts that are really set are shown.
 --------------------------------------------------------------------------------
-local function shortcutLabel(binding)
-    if not binding or not binding.mods or not binding.key then
-        return ""
+local function outlookFontItems()
+    local function title(text, shortcut)
+        return shortcut and (text .. "  " .. shortcut) or text
     end
-    local symbols = { ctrl = "\u{2303}", alt = "\u{2325}", cmd = "\u{2318}", shift = "\u{21E7}" }
-    local parts = {}
-    for _, m in ipairs(binding.mods) do
-        table.insert(parts, symbols[m] or m)
-    end
-    table.insert(parts, string.upper(binding.key))
-    return "  " .. table.concat(parts)
+    local next_size = of.toggleState and "Smaller" or "Larger"
+    return {
+        { title = of.name, disabled = true },
+        {
+            title = title("Larger Text Size", shortcuts.increase),
+            fn = function()
+                of.adjustTextSize(true, report)
+            end,
+        },
+        {
+            title = title("Smaller Text Size", shortcuts.decrease),
+            fn = function()
+                of.adjustTextSize(false, report)
+            end,
+        },
+        {
+            title = title("Toggle Text Size (Next: " .. next_size .. ")", shortcuts.toggle),
+            fn = function()
+                of.toggleTextSize(report)
+            end,
+        },
+        { title = "-" },
+        { title = "Reload Config", fn = hs.reload },
+    }
 end
 
-local menuItems = {
-    {
-        title = "Larger Text Size" .. shortcutLabel(of.cfg.hotkeys.increase),
-        fn = function()
-            of.adjustTextSize(true, function(ok)
-                report(ok, "increase")
-            end)
-        end,
-    },
-    {
-        title = "Smaller Text Size" .. shortcutLabel(of.cfg.hotkeys.decrease),
-        fn = function()
-            of.adjustTextSize(false, function(ok)
-                report(ok, "decrease")
-            end)
-        end,
-    },
-    {
-        title = "Toggle Text Size" .. shortcutLabel(of.cfg.hotkeys.toggle),
-        fn = function()
-            of.toggleTextSize(function(ok)
-                report(ok, "toggle")
-            end)
-        end,
-    },
-    { title = "-" },
-    {
-        title = "Reload Config",
-        fn = function()
-            hs.reload()
-        end,
-    },
-}
-
 --------------------------------------------------------------------------------
--- 5) Create the menubar icon. It must live in a global: Hammerspoon removes a
+-- 4) Create the menubar item. It must live in a global: Hammerspoon removes a
 --    menubar item once its object is garbage-collected, and locals of this file
 --    go out of scope when it finishes loading.
 --------------------------------------------------------------------------------
 outlookFontMenu = hs.menubar.new()
 if outlookFontMenu then
-    outlookFontMenu:setTitle("A")
-    outlookFontMenu:setTooltip("Outlook Font Size Shortcuts")
-    outlookFontMenu:setMenu(menuItems)
+    local icon = of.menubarIcon()
+    if icon then
+        outlookFontMenu:setIcon(icon, true)
+    else
+        outlookFontMenu:setTitle("A")
+    end
+    outlookFontMenu:setTooltip(of.name .. ": change the text display size")
+    outlookFontMenu:setMenu(outlookFontItems)
 else
-    of.notify("Outlook Font", "Could not create menubar item. Check the Hammerspoon console for errors.")
+    of.notify(of.name, "The menubar item could not be created. The shortcuts still work.")
 end

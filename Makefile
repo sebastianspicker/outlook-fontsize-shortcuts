@@ -13,11 +13,12 @@ TOOLS_LUACHECK_VERSION ?= 1.2.0-1
 .PHONY: tools lint fmt fmt-check test check clean
 
 tools:
-	@command -v $(LUAROCKS) >/dev/null || (echo "Missing '$(LUAROCKS)' (try: brew install luarocks)" && exit 1)
+	@command -v $(LUAROCKS) >/dev/null || (echo "Missing '$(LUAROCKS)' (try: brew install luarocks lua@5.4)" && exit 1)
 	@mkdir -p $(LUAROCKS_TREE)
 	@$(ROCKS) install luacheck $(TOOLS_LUACHECK_VERSION)
 
-lint: $(LUACHECK)
+lint:
+	@test -x $(LUACHECK) || (echo "Missing luacheck (run: make tools)" && exit 1)
 	@$(LUACHECK) .
 
 fmt:
@@ -28,7 +29,9 @@ fmt-check:
 	@command -v stylua >/dev/null || (echo "Missing 'stylua' (try: brew install stylua)" && exit 1)
 	@stylua --check .
 
+# Hammerspoon embeds Lua $(LUA_VERSION); the tests also run on newer versions, but say so.
 test:
+	@$(LUA) -e 'if _VERSION ~= "Lua $(LUA_VERSION)" then print("Note: testing with " .. _VERSION .. ", Hammerspoon uses Lua $(LUA_VERSION)") end'
 	@$(LUA) test/attempt_test.lua
 
 check: fmt-check lint test

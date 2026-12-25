@@ -41,16 +41,6 @@ jobs:
         with:
           luaRocksVersion: "3.12.2"
 
-      - name: Cache LuaRocks
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ./.luarocks
-            ~/.cache/luarocks
-          key: ${{ runner.os }}-luarocks-${{ hashFiles('Makefile', '.luacheckrc', '.stylua.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-luarocks-
-
       - name: Format check (StyLua)
         uses: JohnnyMorganz/stylua-action@479972f01e665acfcba96ada452c36608bdbbb5e # v4
         with:

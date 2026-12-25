@@ -13,7 +13,7 @@
     "timeout": 3
   },
 
-  // Retries when opening the menu or interacting with Outlook's UI fails
+  // Retries when the settings window opened but the size could not be changed
   "retry": {
     // Retries after the first attempt
     "attempts": 2,
@@ -21,11 +21,11 @@
     "interval": 0.2
   },
 
-  // On-screen overlay after a change; set "showOverlay" to false to disable it
+  // Seconds the overlay confirms a change; "showOverlay": false uses notifications instead
   "overlayDuration": 1.2,
   "showOverlay": true,
 
-  // Hotkeys (mods: any of "ctrl", "alt", "cmd", "shift"; key: single character).
+  // Hotkeys (mods: any of "ctrl", "alt", "cmd", "shift"; key: a character or a name such as "f18").
   // Set "toggle" to false to disable the toggle hotkey.
   "hotkeys": {
     "increase": { "mods": ["ctrl", "alt", "cmd"], "key": "g" },

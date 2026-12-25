@@ -1,161 +1,140 @@
+-- Outlook concern: one attempt to change the text display size through Outlook's settings window.
 local ax = require("outlook_font.ax")
 
 local M = {}
 
 local BUNDLE_ID = "com.microsoft.Outlook"
 
-local MSG_NO_AX = "Cannot access Outlook UI. Check Accessibility permissions and restart Hammerspoon."
-local MSG_WINDOW_TIMEOUT = "Timed out waiting for the settings window. If Outlook's Settings window is already open, "
-    .. "close it and try again; otherwise increase delays.timeout in outlook-font.json."
-local MSG_PANE_TIMEOUT = "Timed out waiting for the General pane. "
-    .. "Try increasing delays.timeout in outlook-font.json."
-local MSG_NO_SLIDER = "Font size slider not found in Preferences. Outlook's UI may have changed."
-local MSG_SLIDER_RANGE = "Cannot read slider range. Outlook's UI may have changed."
-local MSG_SLIDER_SET = "Could not move the font size slider. Check Accessibility permissions."
-local MSG_AT_MAX = "Text is already at the largest size."
-local MSG_AT_MIN = "Text is already at the smallest size."
-local MSG_NO_GENERAL = "'General' tile not found in settings. Outlook's UI may have changed."
-local MSG_NO_BUTTONS = "Size buttons not found in settings. Outlook's UI may have changed."
-local MSG_BUTTON_PRESS = "Could not click the size button. Outlook's UI may have changed."
+-- Every failure has a short title and one next step.
+local function failure(title, message)
+    return { title = title, message = message }
+end
 
-function M.find_app(deps, cfg)
-    -- 1) Try by bundle ID (most robust)
-    local app = deps.application.get(BUNDLE_ID)
-    if app then
-        return app
-    end
+local BY_HAND = "Change it in Outlook's settings, under Text display size."
+local FAIL = {
+    not_responding = failure("Outlook isn't responding", "Wait a moment, then press the shortcut again."),
+    no_window = failure("Settings didn't open", "Close Outlook's Settings window if it is open, then try again."),
+    unknown_window = failure(
+        "Settings not recognized",
+        "Close the window Outlook opened. For other languages, see Troubleshooting in the README."
+    ),
+    no_pane = failure("Text size not changed", "The size control didn't appear. " .. BY_HAND),
+    no_control = failure("Text size not changed", "No size control found. " .. BY_HAND),
+    unconfirmed = failure("Check the text size", "Outlook didn't confirm the change. Look before you try again."),
+    at_max = failure("Largest size", "Outlook has no larger text display size."),
+    at_min = failure("Smallest size", "Outlook has no smaller text display size."),
+}
+M.FAIL = FAIL
 
-    -- 2) Fallback to names
-    for _, name in ipairs(cfg.appNames or {}) do
-        app = deps.application.find(name)
-        if app then
-            return app
-        end
+-- The settings pane that last had the size control ("general" or "fonts"), until Hammerspoon reloads.
+local known_pane = nil
+
+function M.find_app(deps)
+    -- By bundle id only: a search by name also matches other apps and window titles.
+    return deps.application.applicationsForBundleID(BUNDLE_ID)[1]
+end
+
+function M.ax_app(deps, app)
+    return deps.axuielement.applicationElement(app)
+end
+
+-- Outlook's windows, or nil if they could not be read.
+local function read_windows(ax_app)
+    local ok, windows = pcall(function()
+        return ax_app:attributeValue("AXWindows")
+    end)
+    if ok and type(windows) == "table" then
+        return windows
     end
     return nil
 end
 
-function M.ax_app(deps, app)
-    local pid = app and app.pid and app:pid() or nil
-    if not pid then
-        return nil
-    end
-    return deps.axuielement.applicationElement(pid)
-end
-
-local function get_windows(ax_app)
-    if not ax_app then
-        return {}
-    end
-    local ok, value = pcall(function()
-        return ax_app:attributeValue("AXWindows")
-    end)
-    if ok and value then
-        return value
-    end
-    return {}
-end
-
--- Returns the windows in current_windows that are not in prev_windows (AX elements compare with ==).
-local function find_new_windows(prev_windows, current_windows)
+-- Windows in `current` that are not in `before` (accessibility elements compare with ==).
+local function new_windows(before, current)
     local found = {}
-    for _, w in ipairs(current_windows or {}) do
+    for _, window in ipairs(current) do
         local known = false
-        for _, p in ipairs(prev_windows or {}) do
-            if w == p then
-                known = true
-                break
-            end
+        for _, old in ipairs(before) do
+            known = known or window == old
         end
         if not known then
-            table.insert(found, w)
+            table.insert(found, window)
         end
     end
     return found
 end
 
-local function has_any_text(win, labels)
-    return ax.find_role_or_static_text(win, nil, labels) ~= nil
+-- Settings windows show the settings header or the size label. A window with neither counts only if
+-- it has a single slider and nothing to read or write mail in.
+local function is_settings(nodes, cfg)
+    if #ax.labels(nodes, cfg.headerLabels) > 0 or #ax.labels(nodes, cfg.labelTexts) > 0 then
+        return true
+    end
+    return ax.only_slider(nodes) ~= nil and ax.count(nodes, "AXTextArea") + ax.count(nodes, "AXWebArea") == 0
 end
 
--- True if window looks like Settings/Preferences: slider, personal-settings header, or size label.
--- One tree walk per candidate; only windows that appeared after opening Settings are checked.
-local function looks_like_settings(win, cfg)
-    if not win then
-        return false
-    end
-    local labels = {}
-    for _, list in ipairs({ cfg.headerLabels or {}, cfg.labelTexts or {} }) do
-        table.move(list, 1, #list, #labels + 1, labels)
-    end
-    return ax.find_role_or_static_text(win, "AXSlider", labels) ~= nil
-end
-
--- hs.axuielement's performAction returns the element on success, false on
--- kAXErrorCannotComplete (which includes timeouts), and nil + error otherwise.
-local function press(elem)
-    if not elem then
-        return false
-    end
+-- hs.axuielement's performAction returns the element on success, false on kAXErrorCannotComplete
+-- (which includes timeouts where the press still lands), and nil + error otherwise.
+local function press(element)
     local ok, result = pcall(function()
-        return elem:performAction("AXPress")
+        return element:performAction("AXPress")
     end)
-    return ok and result ~= nil and result ~= false
+    return ok and result or nil, ok and result == false
 end
 
--- Closes `win` itself; a keystroke would hit whatever window has focus, even in another app.
-local function close_window(deps, app, win)
-    local btn = win:attributeValue("AXCloseButton")
-    if btn and btn:performAction("AXPress") then
-        return
+-- Closes `window` itself. Cmd+W is only a fallback: it hits whatever window has focus, so it is sent
+-- only when this window has it and its close button is missing or certainly failed.
+local function close_window(deps, app, window)
+    local button = window:attributeValue("AXCloseButton")
+    if button then
+        local pressed, unconfirmed = press(button)
+        if pressed or unconfirmed then
+            return
+        end
     end
-    local ax_app = M.ax_app(deps, app)
-    if ax_app and ax_app:attributeValue("AXFocusedWindow") == win then
+    if M.ax_app(deps, app):attributeValue("AXFocusedWindow") == window then
         deps.eventtap.keyStroke({ "cmd" }, "w", nil, app)
     end
 end
 
--- Performs ONE attempt and calls cb(ok, err, retryable, at_limit) exactly once.
--- at_limit is true when the size control was already at its limit (nothing changed).
-function M.attempt(deps, cfg, app, isPlus, cb)
+-- Performs ONE attempt and calls done(outcome) exactly once. outcome:
+--   ok         true if the size changed
+--   title, message   what went wrong and what to do next (ok = false)
+--   detail     technical reason for the console, or nil
+--   retryable  true if nothing changed and another attempt may work
+--   at_limit   true if the size was already the largest or smallest
+--   position   { value, min, max } of the slider after the attempt, or nil if unknown
+function M.attempt(deps, cfg, app, is_plus, done)
     local finished = false
-    local win = nil
+    local window = nil
     local mutated = false
 
-    local function finish(ok, err, retryable, at_limit)
+    local function finish(outcome)
         if finished then
             return
+        end
+        if window then
+            pcall(close_window, deps, app, window)
         end
         finished = true
-        cb(ok, err, retryable, at_limit)
+        done(outcome)
     end
 
-    -- Closes the settings window (only once one was found); never throws.
-    local function close()
-        if win then
-            pcall(close_window, deps, app, win)
-        end
+    local function fail(reason, options)
+        options = options or {}
+        finish({
+            ok = false,
+            title = reason.title,
+            message = reason.message,
+            detail = options.detail,
+            retryable = (options.retryable and not mutated) or false,
+            at_limit = options.at_limit or false,
+            position = options.position,
+        })
     end
 
-    local function fail(err, retryable, at_limit)
-        if finished then
-            return
-        end
-        close()
-        finish(false, tostring(err), (retryable and not mutated) or false, at_limit or false)
-    end
-
-    local function succeed()
-        if finished then
-            return
-        end
-        close()
-        finish(true)
-    end
-
-    -- Wraps a callback so any thrown error reaches cb (retryable only before mutation).
-    -- Errors raised after cb already ran (i.e. by cb itself) are re-raised so they
-    -- surface in the Hammerspoon console instead of vanishing.
+    -- Wraps a callback so an unexpected error ends the attempt (retryable only before the change).
+    -- Errors raised by done() itself are passed on, so they show up in the Hammerspoon console.
     local function guarded(fn)
         return function(...)
             local ok, err = pcall(fn, ...)
@@ -163,200 +142,209 @@ function M.attempt(deps, cfg, app, isPlus, cb)
                 if finished then
                     error(err, 0)
                 end
-                fail(err, true)
+                fail(mutated and FAIL.unconfirmed or FAIL.no_control, { retryable = true, detail = tostring(err) })
             end
         end
     end
 
-    -- Polls check() until truthy; calls on_ready(), or on_timeout() once the timeout elapsed.
+    -- Polls check() until it returns a value, then calls on_ready(value); on_timeout() after the timeout.
     local function wait_for(check, on_ready, on_timeout)
-        local start_time = deps.timer.secondsSinceEpoch()
-        local timed_out = false
-        local poll_err = nil
+        local deadline = deps.timer.secondsSinceEpoch() + cfg.delays.timeout
+        local value, poll_error, timed_out
         deps.timer.waitUntil(
             function()
-                local ok, result = pcall(function()
-                    if deps.timer.secondsSinceEpoch() - start_time > cfg.delays.timeout then
-                        timed_out = true
-                        return true
-                    end
-                    return check()
-                end)
+                local ok, result = pcall(check)
                 if not ok then
-                    poll_err = result
-                    return true
+                    poll_error = result
+                else
+                    value = result
                 end
-                return result
+                timed_out = deps.timer.secondsSinceEpoch() > deadline
+                return poll_error ~= nil or value or timed_out
             end,
             guarded(function()
-                if poll_err ~= nil then
-                    error(poll_err, 0)
-                end
-                if timed_out then
-                    on_timeout()
+                if poll_error ~= nil then
+                    error(poll_error, 0)
+                elseif value then
+                    on_ready(value)
                 else
-                    on_ready()
+                    on_timeout()
                 end
             end),
             cfg.delays.waitInterval
         )
     end
 
-    local function legacy_step()
-        local slider = ax.find_first_by_role(win, "AXSlider")
-        if not slider then
-            error(MSG_NO_SLIDER, 0)
+    local function move_slider(slider)
+        local value = slider:attributeValue("AXValue")
+        local min = slider:attributeValue("AXMinValue")
+        local max = slider:attributeValue("AXMaxValue")
+        if type(value) ~= "number" or type(min) ~= "number" or type(max) ~= "number" then
+            fail(FAIL.no_control, { retryable = true, detail = "the slider range is not readable" })
+            return
         end
-        local val = slider:attributeValue("AXValue")
-        local minv = slider:attributeValue("AXMinValue")
-        local maxv = slider:attributeValue("AXMaxValue")
-        if val == nil or minv == nil or maxv == nil then
-            error(MSG_SLIDER_RANGE, 0)
-        end
-        -- Legacy Outlook slider uses integer steps (Standard/Large/Larger)
-        local newv = isPlus and math.min(val + 1, maxv) or math.max(val - 1, minv)
-        if newv == val then
-            fail(isPlus and MSG_AT_MAX or MSG_AT_MIN, false, true)
+        local target = is_plus and math.min(value + 1, max) or math.max(value - 1, min)
+        if target == value then
+            local position = { value = value, min = min, max = max }
+            fail(is_plus and FAIL.at_max or FAIL.at_min, { at_limit = true, position = position })
             return
         end
         mutated = true
-        if not slider:setAttributeValue("AXValue", newv) then
-            error(MSG_SLIDER_SET, 0)
-        end
-        succeed()
-    end
-
-    local function press_size_button()
-        local buttons = ax.find_button_group_near_labels(win, cfg.labelTexts)
-        if not buttons then
-            error(MSG_NO_BUTTONS, 0)
-        end
-        local btn = ax.button_by_size_label(buttons, cfg.overlayText.larger, cfg.overlayText.smaller, isPlus)
-        if not btn then
-            btn = isPlus and buttons[#buttons] or buttons[1]
-        end
-        if btn:attributeValue("AXEnabled") == false then
-            -- A disabled size button means the text is already at that limit.
-            fail(isPlus and MSG_AT_MAX or MSG_AT_MIN, false, true)
+        if not slider:setAttributeValue("AXValue", target) then
+            fail(FAIL.unconfirmed, { detail = "setting the slider failed" })
             return
         end
-        -- Once pressed, never retry: false (kAXErrorCannotComplete, e.g. a timeout) or an error
-        -- does not prove the press failed, and a retry could change the size twice.
-        mutated = true
-        local ok, result = pcall(function()
-            return btn:performAction("AXPress")
+        -- Setting a value that Outlook ignores raises no error, so wait until the slider has moved.
+        wait_for(function()
+            local current = slider:attributeValue("AXValue")
+            return type(current) == "number" and current ~= value and current or nil
+        end, function(current)
+            finish({ ok = true, position = { value = current, min = min, max = max } })
+        end, function()
+            fail(FAIL.unconfirmed, { detail = "the slider did not move" })
         end)
-        if not ok or not result then
-            error(MSG_BUTTON_PRESS, 0)
-        end
-        succeed()
     end
 
-    local function new_outlook_step()
-        local pressed = false
-        local header
-        for _, hl in ipairs(cfg.headerLabels or {}) do
-            header = ax.find_static_text(win, hl)
-            if header then
-                break
-            end
+    local function press_size_button(button)
+        if button:attributeValue("AXEnabled") == false then
+            fail(is_plus and FAIL.at_max or FAIL.at_min, { at_limit = true })
+            return
         end
-        if header then
-            local parent = header:attributeValue("AXParent")
-            local siblings = parent and parent:attributeValue("AXChildren") or {}
-            local header_idx
-            for i, v in ipairs(siblings) do
-                if v == header then
-                    header_idx = i
-                    break
-                end
-            end
-            local general = header_idx and header_idx > 1 and siblings[header_idx - 1] or nil
-            pressed = press(general)
+        -- Once pressed, never retry: a timeout does not prove that the press failed.
+        mutated = true
+        if not press(button) then
+            fail(FAIL.unconfirmed, { detail = "pressing the size button was not confirmed" })
+            return
         end
-        if not pressed then
-            for _, label in ipairs(cfg.generalLabels or {}) do
-                local label_node = ax.find_static_text(win, label)
-                if label_node then
-                    local btn = ax.find_ancestor_by_role(label_node, "AXButton") or label_node
-                    if press(btn) then
-                        pressed = true
-                        break
-                    end
-                end
-            end
-        end
-        if not pressed and not has_any_text(win, cfg.labelTexts) then
-            error(MSG_NO_GENERAL, 0)
-        end
-
-        wait_for(
-            function()
-                return has_any_text(win, cfg.labelTexts)
-            end,
-            press_size_button,
-            function()
-                fail(MSG_PANE_TIMEOUT, false)
-            end
-        )
+        finish({ ok = true })
     end
 
-    local function run_step(legacy)
-        if legacy then
-            legacy_step()
+    local words = {
+        { larger = cfg.largerLabels, smaller = cfg.smallerLabels },
+        -- Older configs named the buttons through the overlay text.
+        { larger = { cfg.overlayText.larger }, smaller = { cfg.overlayText.smaller } },
+    }
+
+    local function use(control)
+        if control.slider then
+            move_slider(control.slider)
         else
-            new_outlook_step()
+            press_size_button(control.button)
         end
     end
 
-    local function try_select_menu(menu_path)
+    -- Opens the pane with the size control: General in New Outlook, Fonts in Legacy Outlook.
+    -- Returns the pane that was opened and the other one if its tile exists too.
+    local function open_pane(nodes, first)
+        local tiles = {
+            general = ax.tiles(nodes, cfg.generalLabels),
+            fonts = ax.tiles(nodes, cfg.fontsLabels),
+        }
+        for _, pane in ipairs({ first, first == "general" and "fonts" or "general" }) do
+            for _, tile in ipairs(tiles[pane]) do
+                local pressed, unconfirmed = press(tile.element)
+                if pressed or unconfirmed then
+                    local other = pane == "general" and "fonts" or "general"
+                    return pane, #tiles[other] > 0 and other or nil
+                end
+            end
+        end
+        local tile = ax.unlabelled_before(nodes, cfg.headerLabels)
+        if tile and press(tile.element) then
+            return "general", nil
+        end
+        return nil
+    end
+
+    local function change_size(nodes, first_pane)
+        local control = ax.size_control(nodes, cfg.labelTexts, words, is_plus)
+        local label_visible = #ax.labels(nodes, cfg.labelTexts) > 0
+        control = control or (not label_visible and ax.only_slider(nodes))
+        if control then
+            use(control)
+            return
+        end
+
+        local pane, other
+        if not label_visible then
+            pane, other = open_pane(nodes, known_pane or first_pane)
+            if not pane then
+                fail(FAIL.no_pane, { retryable = true, detail = "no General or Fonts tile found" })
+                return
+            end
+        end
+
+        local unknown = {}
+        wait_for(function()
+            local current = ax.snapshot(window)
+            local found
+            found, unknown = ax.size_control(current, cfg.labelTexts, words, is_plus)
+            -- A slider that is not beside the size label is trusted in the Fonts pane only.
+            local fonts = pane == "fonts" or (not pane and first_pane == "fonts")
+            return found or (fonts and ax.only_slider(current))
+        end, function(found)
+            known_pane = pane or known_pane
+            use(found)
+        end, function()
+            -- Try the other pane once; if that fails too, start over with the next shortcut.
+            local try_other = other ~= nil and known_pane == nil
+            known_pane = try_other and other or nil
+            if unknown and #unknown > 0 then
+                local names = '"' .. table.concat(unknown, '", "') .. '"'
+                fail(FAIL.no_control, {
+                    retryable = try_other,
+                    detail = "buttons not recognized: " .. names .. "; add them to largerLabels and smallerLabels",
+                })
+            else
+                fail(FAIL.no_pane, { retryable = try_other, detail = "no size control in the settings pane" })
+            end
+        end)
+    end
+
+    local function select_menu(path)
         local ok, selected = pcall(function()
-            return app:selectMenuItem(menu_path)
+            return app:selectMenuItem(path)
         end)
         return ok and selected == true
     end
 
-    local function body()
+    guarded(function()
         local ax_app = M.ax_app(deps, app)
-        if not ax_app then
-            fail(MSG_NO_AX, false)
+        local before = ax_app and read_windows(ax_app)
+        if not before then
+            -- Without this list, open mail windows would look new.
+            fail(FAIL.not_responding, { retryable = true, detail = "Outlook's windows could not be read" })
             return
         end
 
-        local before = get_windows(ax_app)
-
-        -- The menu that opened the window tells New from Legacy. Translated menus match neither
-        -- name; then ⌘, (the same key in every language) opens settings and a slider means Legacy.
-        local legacy
-        if try_select_menu(cfg.settingsMenu) then
-            legacy = false
-        elseif try_select_menu(cfg.preferencesMenu) then
-            legacy = true
-        else
-            deps.eventtap.keyStroke({ "cmd" }, ",", nil, app)
+        local first_pane = "general"
+        if not select_menu(cfg.settingsMenu) then
+            if select_menu(cfg.preferencesMenu) then
+                first_pane = "fonts"
+            else
+                -- Translated menus match neither name; Cmd+, opens the settings in every language.
+                deps.eventtap.keyStroke({ "cmd" }, ",", nil, app)
+            end
         end
 
-        local candidate
+        local unrecognized = false
         wait_for(function()
-            for _, w in ipairs(find_new_windows(before, get_windows(ax_app))) do
-                if looks_like_settings(w, cfg) then
-                    candidate = w
-                    return true
+            local opened = new_windows(before, read_windows(ax_app) or before)
+            unrecognized = #opened > 0
+            for _, candidate in ipairs(opened) do
+                local nodes = ax.snapshot(candidate)
+                if is_settings(nodes, cfg) then
+                    window = candidate
+                    return nodes
                 end
             end
-            return false
+            return nil
+        end, function(nodes)
+            change_size(nodes, first_pane)
         end, function()
-            win = candidate
-            if legacy == nil then
-                legacy = ax.find_first_by_role(win, "AXSlider") ~= nil
-            end
-            run_step(legacy)
-        end, function()
-            fail(MSG_WINDOW_TIMEOUT, false)
+            fail(unrecognized and FAIL.unknown_window or FAIL.no_window)
         end)
-    end
-
-    guarded(body)()
+    end)()
 end
 
 return M

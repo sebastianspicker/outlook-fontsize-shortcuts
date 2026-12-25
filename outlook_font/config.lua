@@ -127,7 +127,6 @@ local function strip_jsonc(raw)
 end
 
 local default_cfg = {
-    appNames = { "Outlook", "Microsoft Outlook" },
     settingsMenu = { "Outlook", "Settings…" },
     preferencesMenu = { "Outlook", "Preferences…" },
     headerLabels = {
@@ -137,15 +136,50 @@ local default_cfg = {
         "Configuración personal",
     },
     generalLabels = {
-        "General",
+        "General", -- also Spanish
         "Allgemein",
         "Général",
+    },
+    fontsLabels = {
+        "Fonts",
+        "Schriftarten",
+        "Polices",
+        "Fuentes",
     },
     labelTexts = {
         "Text display size",
         "Größe der Textanzeige",
+        "Textanzeigegröße",
         "Taille d'affichage du texte",
         "Tamaño de visualización de texto",
+    },
+    -- Words that identify the size buttons. The translations are unconfirmed; one that Outlook
+    -- doesn't use has no effect.
+    largerLabels = {
+        "Larger",
+        "Increase",
+        "+",
+        "Größer",
+        "Vergrößern",
+        "Plus grand",
+        "Agrandir",
+        "Augmenter",
+        "Más grande",
+        "Aumentar",
+    },
+    smallerLabels = {
+        "Smaller",
+        "Decrease",
+        "-",
+        "−",
+        "Kleiner",
+        "Verkleinern",
+        "Plus petit",
+        "Réduire",
+        "Diminuer",
+        "Más pequeño",
+        "Reducir",
+        "Disminuir",
     },
     overlayText = {
         larger = "Larger",
@@ -169,114 +203,189 @@ local default_cfg = {
     },
 }
 
+-- Keys of older versions. They have no effect and are not worth a warning.
+local obsolete = { appNames = true, mode = true }
+
+-- Accepted range of every number: { min, max, whole = true | nil }.
+local ranges = {
+    ["delays.activate"] = { 0, 10 },
+    ["delays.waitInterval"] = { 0.01, 5 },
+    ["delays.timeout"] = { 0.1, 60 },
+    ["retry.attempts"] = { 0, 10, whole = true },
+    ["retry.interval"] = { 0, 10 },
+    ["overlayDuration"] = { 0.1, 30 },
+}
+
+-- Names Hammerspoon accepts for modifiers. It silently drops any other name.
+local modifier_names = {
+    cmd = "cmd",
+    command = "cmd",
+    ["⌘"] = "cmd",
+    ctrl = "ctrl",
+    control = "ctrl",
+    ["⌃"] = "ctrl",
+    alt = "alt",
+    option = "alt",
+    ["⌥"] = "alt",
+    shift = "shift",
+    ["⇧"] = "shift",
+}
+local modifier_symbols = { { "ctrl", "⌃" }, { "alt", "⌥" }, { "shift", "⇧" }, { "cmd", "⌘" } }
+
+local function is_text(value)
+    return type(value) == "string" and value:find("%S") ~= nil
+end
+
 local function is_string_array(value)
     if not is_array(value) or #value == 0 then
         return false
     end
     for _, v in ipairs(value) do
-        if type(v) ~= "string" then
+        if not is_text(v) then
             return false
         end
     end
     return true
 end
 
-local function sanitize_config(ext)
-    if type(ext) ~= "table" then
-        return deep_copy(default_cfg), {}
+-- Finds modifier names inside a text such as "cmd-alt", as Hammerspoon does.
+local function split_modifiers(text)
+    local found = {}
+    for name in pairs(modifier_names) do
+        if text:lower():find(name, 1, true) then
+            table.insert(found, name)
+        end
     end
+    return found
+end
 
-    local merged = deep_merge(deep_copy(default_cfg), ext)
+-- Returns a binding as text in macOS order, for example "⌃⌥⌘G", or nil if it is not valid.
+-- Equal shortcuts give equal text. Only function keys may go without a modifier.
+-- With `from_lua` (a binding written in init.lua) everything Hammerspoon accepts is valid: mods as
+-- one text, key codes, and any key without modifiers. Unknown modifier names never are.
+function M.shortcut_text(binding, from_lua)
+    if type(binding) ~= "table" then
+        return nil
+    end
+    local key, mods = binding.key, binding.mods
+    if from_lua and type(key) == "number" then
+        key = " key " .. key
+    end
+    if from_lua and type(mods) == "string" then
+        local found = split_modifiers(mods)
+        mods = (#found > 0 or not is_text(mods)) and found or nil
+    end
+    if not is_text(key) or not is_array(mods) then
+        return nil
+    end
+    local used = {}
+    for _, name in ipairs(mods) do
+        local modifier = type(name) == "string" and modifier_names[name:lower()]
+        if not modifier then
+            return nil
+        end
+        used[modifier] = true
+    end
+    if next(used) == nil and not from_lua and not key:lower():match("^f%d%d?$") then
+        return nil
+    end
+    local text = ""
+    for _, pair in ipairs(modifier_symbols) do
+        text = text .. (used[pair[1]] and pair[2] or "")
+    end
+    return text .. (type(binding.key) == "number" and key or key:upper())
+end
+
+local function sanitize_config(ext)
     local warnings = {}
-
     local function warn(key, expected)
         table.insert(warnings, key .. " (" .. expected .. ")")
     end
 
-    local function reset_top(key)
-        merged[key] = deep_copy(default_cfg[key])
+    if type(ext) ~= "table" then
+        return deep_copy(default_cfg), warnings
     end
 
-    local function ensure_string_array(key)
-        if merged[key] ~= nil and not is_string_array(merged[key]) then
-            warn(key, "string[]")
-            reset_top(key)
-        end
-    end
-
-    local function ensure_table_with_fields(key, fields)
-        if merged[key] == nil then
-            return
-        end
-        if type(merged[key]) ~= "table" or is_array(merged[key]) then
-            warn(key, "table")
-            reset_top(key)
-            return
-        end
-        for subkey, expected in pairs(fields) do
-            local value = merged[key][subkey]
-            if value ~= nil and type(value) ~= expected then
-                warn(key .. "." .. subkey, expected)
-                merged[key][subkey] = default_cfg[key][subkey]
+    -- Unknown keys, at the top level and inside the tables of the defaults.
+    for key, value in pairs(ext) do
+        local default = default_cfg[key]
+        if default == nil then
+            if not obsolete[key] then
+                warn(tostring(key), "unknown key")
+            end
+        elseif type(value) == "table" and type(default) == "table" and not (is_array(default) or is_array(value)) then
+            for subkey in pairs(value) do
+                if default[subkey] == nil then
+                    warn(key .. "." .. tostring(subkey), "unknown key")
+                end
             end
         end
     end
 
-    ensure_string_array("appNames")
-    ensure_string_array("settingsMenu")
-    ensure_string_array("preferencesMenu")
-    ensure_string_array("headerLabels")
-    ensure_string_array("generalLabels")
-    ensure_string_array("labelTexts")
+    local merged = deep_merge(deep_copy(default_cfg), ext)
 
-    ensure_table_with_fields("overlayText", { larger = "string", smaller = "string" })
-    ensure_table_with_fields("delays", { activate = "number", waitInterval = "number", timeout = "number" })
-    ensure_table_with_fields("retry", { attempts = "number", interval = "number" })
-
-    if merged.delays.waitInterval <= 0 then
-        warn("delays.waitInterval", "number > 0")
-        merged.delays.waitInterval = default_cfg.delays.waitInterval
+    for key, default in pairs(default_cfg) do
+        local value = merged[key]
+        if is_array(default) then
+            if not is_string_array(value) then
+                warn(key, "list of texts")
+                merged[key] = deep_copy(default)
+            end
+        elseif type(default) == "table" and (type(value) ~= "table" or is_array(value)) then
+            warn(key, "table")
+            merged[key] = deep_copy(default)
+        end
     end
-    if merged.delays.timeout <= 0 then
-        warn("delays.timeout", "number > 0")
+
+    for _, key in ipairs({ "larger", "smaller" }) do
+        if not is_text(merged.overlayText[key]) then
+            warn("overlayText." .. key, "text")
+            merged.overlayText[key] = default_cfg.overlayText[key]
+        end
+    end
+
+    for path, range in pairs(ranges) do
+        local group, key = path:match("^(%w+)%.(%w+)$")
+        local values = group and merged[group] or merged
+        local defaults = group and default_cfg[group] or default_cfg
+        key = key or path
+        local value = values[key]
+        local valid = type(value) == "number" and value >= range[1] and value <= range[2]
+        if not valid or (range.whole and value % 1 ~= 0) then
+            warn(path, string.format("%snumber from %g to %g", range.whole and "whole " or "", range[1], range[2]))
+            values[key] = defaults[key]
+        end
+    end
+    if merged.delays.waitInterval >= merged.delays.timeout then
+        warn("delays.waitInterval", "less than delays.timeout")
+        merged.delays.waitInterval = default_cfg.delays.waitInterval
         merged.delays.timeout = default_cfg.delays.timeout
     end
-    if merged.retry.interval < 0 then
-        warn("retry.interval", "number >= 0")
-        merged.retry.interval = default_cfg.retry.interval
-    end
 
-    if merged.overlayDuration ~= nil and type(merged.overlayDuration) ~= "number" then
-        warn("overlayDuration", "number")
-        merged.overlayDuration = default_cfg.overlayDuration
-    end
-    if merged.showOverlay ~= nil and type(merged.showOverlay) ~= "boolean" then
-        warn("showOverlay", "boolean")
+    if type(merged.showOverlay) ~= "boolean" then
+        warn("showOverlay", "true or false")
         merged.showOverlay = default_cfg.showOverlay
     end
 
-    local function valid_binding(b)
-        return type(b) == "table" and is_string_array(b.mods) and type(b.key) == "string"
+    local hotkeys = merged.hotkeys
+    local increase, decrease = M.shortcut_text(hotkeys.increase), M.shortcut_text(hotkeys.decrease)
+    if not increase or not decrease or increase == decrease then
+        warn("hotkeys", "increase and decrease need different shortcuts with known mods and a key")
+        hotkeys.increase = deep_copy(default_cfg.hotkeys.increase)
+        hotkeys.decrease = deep_copy(default_cfg.hotkeys.decrease)
+        increase, decrease = M.shortcut_text(hotkeys.increase), M.shortcut_text(hotkeys.decrease)
     end
-    if
-        merged.hotkeys == nil
-        or type(merged.hotkeys) ~= "table"
-        or not valid_binding(merged.hotkeys.increase)
-        or not valid_binding(merged.hotkeys.decrease)
-    then
-        if merged.hotkeys ~= nil then
-            warn("hotkeys", "table with .increase/.decrease { mods, key }")
-        end
-        merged.hotkeys = deep_copy(default_cfg.hotkeys)
-    elseif
-        merged.hotkeys.toggle ~= nil
-        and merged.hotkeys.toggle ~= false
-        and not valid_binding(merged.hotkeys.toggle)
-    then
+    if hotkeys.toggle ~= false and not M.shortcut_text(hotkeys.toggle) then
         warn("hotkeys.toggle", "{ mods, key } or false")
-        merged.hotkeys.toggle = deep_copy(default_cfg.hotkeys.toggle)
+        hotkeys.toggle = deep_copy(default_cfg.hotkeys.toggle)
+    end
+    local toggle = hotkeys.toggle and M.shortcut_text(hotkeys.toggle)
+    if toggle and (toggle == increase or toggle == decrease) then
+        warn("hotkeys.toggle", "same shortcut as another action, turned off")
+        hotkeys.toggle = false
     end
 
+    table.sort(warnings)
     return merged, warnings
 end
 
@@ -286,61 +395,42 @@ end
 
 M.sanitize = sanitize_config
 
--- opts = { path = string (required), decode = function(raw) -> value (may throw) | nil }
--- Returns cfg_or_nil, problems where problems = { { title = ..., message = ... }, ... }.
+-- opts = { path = string, decode = function(raw) -> value } where decode may raise or return nil
+-- for invalid JSON (Hammerspoon's decoder returns nil and logs the reason to its console).
+-- Returns cfg_or_nil, problems where problems is a list of messages.
 function M.load(opts)
-    local cfg_path = opts.path
-
-    local f = io.open(cfg_path, "r")
-    if not f then
-        return nil, {}
+    local file, open_error, code = io.open(opts.path, "r")
+    if not file then
+        -- 2 = ENOENT: the file is optional.
+        if code == 2 then
+            return nil, {}
+        end
+        return nil, { "Can't open " .. tostring(open_error) }
     end
-    local ok_read, raw = pcall(function()
-        return f:read("*a")
-    end)
-    f:close()
-    if not ok_read then
-        return nil,
-            {
-                { title = "Config Error", message = string.format("Failed to read %s (%s)", cfg_path, tostring(raw)) },
-            }
-    end
+    local raw, read_error = file:read("*a")
+    file:close()
     if raw == nil then
-        return nil, {}
+        return nil, { string.format("Can't read %s: %s", opts.path, tostring(read_error)) }
     end
 
     local stripped = strip_jsonc(raw)
-    local ext, decode_err
-    if type(opts.decode) ~= "function" then
-        decode_err = "no JSON decoder available"
-    else
-        local ok, value = pcall(opts.decode, stripped)
-        if ok then
-            ext = value
-        else
-            decode_err = tostring(value)
-        end
+    if not stripped:find("%S") then
+        return nil, {}
+    end
+    local ok, value = pcall(opts.decode, stripped)
+    if not ok or value == nil then
+        local reason = ok and "see the Hammerspoon Console" or tostring(value)
+        return nil, { string.format("%s is not valid JSON, so the defaults are used (%s).", opts.path, reason) }
+    end
+    if type(value) ~= "table" or (is_array(value) and next(value) ~= nil) then
+        return nil, { string.format("%s must contain one { ... } object, so the defaults are used.", opts.path) }
     end
 
-    if type(ext) == "table" then
-        local cfg, warnings = sanitize_config(ext)
-        local problems = {}
-        if #warnings > 0 then
-            table.insert(problems, {
-                title = "Config Warning",
-                message = "Invalid config keys reset to defaults: " .. table.concat(warnings, ", "),
-            })
-        end
-        return cfg, problems
-    elseif ext ~= nil then
-        return nil, { { title = "Config Error", message = string.format("Expected object in %s", cfg_path) } }
-    elseif decode_err then
-        return nil,
-            {
-                { title = "Config Error", message = string.format("Failed to parse %s (%s)", cfg_path, decode_err) },
-            }
+    local cfg, warnings = sanitize_config(value)
+    if #warnings > 0 then
+        return cfg, { "Ignored in outlook-font.json: " .. table.concat(warnings, "; ") .. "." }
     end
-    return nil, {}
+    return cfg, {}
 end
 
 return M
